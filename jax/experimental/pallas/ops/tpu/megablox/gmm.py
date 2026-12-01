@@ -356,8 +356,6 @@ def gmm(
           f"group_offset must be a ()-shaped array. Got: {group_offset.shape}."
       )
     group_offset = group_offset[None]
-  num_current_groups = rhs.shape[0]
-  num_total_groups = group_sizes.shape[0]
   lhs, group_sizes, input_dtype = _validate_args(
       lhs=lhs, rhs=rhs, group_sizes=group_sizes
   )
@@ -551,7 +549,9 @@ def gmm(
       rhs,
       existing_out,
   )
-  if existing_out is None and num_current_groups < num_total_groups:
+  if existing_out is None:
+    # Zero rows outside [group_start, group_end), including unvisited or
+    # partially written tail rows when sum(group_sizes) < m.
     out = _zero_uninitialized_memory(
         out,
         start_group=group_offset[0],

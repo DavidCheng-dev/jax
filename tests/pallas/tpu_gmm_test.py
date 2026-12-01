@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import functools
+from typing import Literal
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
+from jax.experimental.pallas import tpu as pltpu
 import jax.experimental.pallas.ops.tpu.megablox as mblx
 import jax.numpy as jnp
 import numpy as np
@@ -59,22 +61,21 @@ def group_sizes_strategy(
     draw: hps.DrawFn, m: int, num_groups: int
 ) -> jnp.ndarray:
   # Randomly sample the ends of the groups in the m-dimension. Let the fuzzer
-  # sample with replacement so that it's possible to get zero-sized groups. Get
-  # 'num_groups - 1' run ends. The final group will end at 'm'.
-  ends_no_final = np.sort(
+  # sample with replacement so that it's possible to get zero-sized groups, and
+  # allow the final group to end at or before 'm' so sum(group_sizes) <= m.
+  ends = np.sort(
       np.array(
           [
               draw(hps.integers(min_value=0, max_value=m))
-              for _ in range(num_groups - 1)
+              for _ in range(num_groups)
           ],
           dtype=np.int32,
       ),
   )
-  ends = np.concatenate([ends_no_final, np.array([m], dtype=np.int32)])
 
   # Calculate the run starts by shifting ends 1 to the right. The first run
   # starts at zero.
-  starts = np.concatenate([np.zeros(1, dtype=np.int32), ends_no_final])
+  starts = np.concatenate([np.zeros(1, dtype=np.int32), ends[:-1]])
   return jnp.array(ends - starts, dtype=jnp.int32)
 
 GROUPED_MATMUL_TESTS = (
@@ -127,6 +128,13 @@ def reference_gmm(
 
     out.append(result)
     start += group_sizes[i]
+  if start < lhs.shape[0]:
+    out.append(
+        jnp.zeros(
+            (lhs.shape[0] - start, rhs.shape[2]),
+            dtype=preferred_element_type,
+        )
+    )
   return jnp.concatenate(out, axis=0)
 
 def tolerances(
@@ -144,16 +152,61 @@ def tolerances(
     return 1e-3, 1e-2  # atol, rtol
   return 1e-3, 1e-5  # atol, rtol
 
-# TODO(tgale): Fix errors with strict dtype promotion.
-@jtu.with_config(jax_numpy_dtype_promotion="standard")
-@jtu.thread_unsafe_test_class(condition=not htu.hypothesis_is_thread_safe())
-class GroupedMatmulTest(jtu.JaxTestCase):
+TAIL_ZEROING_TEST_CASES = (
+    dict(
+        testcase_name="all_zero",
+        m=256,
+        k=128,
+        n=128,
+        tiling=(128, 128, 128),
+        group_sizes=(0, 0),
+        transpose_rhs=False,
+        dtype=jnp.float32,
+    ),
+    dict(
+        testcase_name="partial_last_tile",
+        m=256,
+        k=128,
+        n=128,
+        tiling=(128, 128, 128),
+        group_sizes=(60, 80),
+        transpose_rhs=False,
+        dtype=jnp.float32,
+    ),
+    dict(
+        testcase_name="unaligned_boundary",
+        m=256,
+        k=256,
+        n=256,
+        tiling=(64, 128, 128),
+        group_sizes=(10, 60, 0, 15),
+        transpose_rhs=False,
+        dtype=jnp.float32,
+    ),
+    dict(
+        testcase_name="single_tile_partial",
+        m=128,
+        k=128,
+        n=128,
+        tiling=(128, 128, 128),
+        group_sizes=(60, 40),
+        transpose_rhs=False,
+        dtype=jnp.float32,
+    ),
+    dict(
+        testcase_name="transpose_rhs_bf16",
+        m=256,
+        k=128,
+        n=128,
+        tiling=(128, 128, 128),
+        group_sizes=(60, 80),
+        transpose_rhs=True,
+        dtype=jnp.bfloat16,
+    ),
+)
 
-  def setUp(self):
-    if not jtu.test_device_matches(["tpu"]):
-      self.skipTest("Test requires TPU device.")
 
-    super().setUp()
+class _GroupedMatmulTailCheckMixin:
 
   def assert_allclose(
       self,
@@ -170,6 +223,164 @@ class GroupedMatmulTest(jtu.JaxTestCase):
         atol=atol,
         rtol=rtol,
     )
+
+  def _assert_tail_zeroing_and_grad(
+      self,
+      *,
+      m: int,
+      k: int,
+      n: int,
+      tiling: tuple[int, int, int],
+      group_sizes: tuple[int, ...],
+      transpose_rhs: bool,
+      dtype: jax.typing.DTypeLike,
+      interpret: bool | pltpu.InterpretParams,
+  ):
+    active_rows = sum(group_sizes)
+    lhs = random_dense(self.rng(), (m, k), dtype, limit=1)
+    rhs_base = random_dense(
+        self.rng(), (len(group_sizes), k, n), dtype, limit=1
+    )
+    rhs_arg = rhs_base.swapaxes(1, 2) if transpose_rhs else rhs_base
+    gs = jnp.array(group_sizes, dtype=jnp.int32)
+    atol, rtol = tolerances(dtype, dtype, dtype)
+
+    gmm_fn = lambda l, r: mblx.gmm(
+        l,
+        r,
+        gs,
+        preferred_element_type=dtype,
+        tiling=tiling,
+        transpose_rhs=transpose_rhs,
+        interpret=interpret,
+    )
+    ref_fn = lambda l, r: jax.lax.ragged_dot(
+        l,
+        r.swapaxes(1, 2) if transpose_rhs else r,
+        gs,
+        preferred_element_type=dtype,
+    )
+
+    out, vjpfun = jax.vjp(gmm_fn, lhs, rhs_arg)
+    ref_out, ref_vjpfun = jax.vjp(ref_fn, lhs, rhs_arg)
+    np.testing.assert_array_equal(
+        np.asarray(out[active_rows:], dtype=np.float32), 0.0
+    )
+    self.assert_allclose(out, ref_out, atol=atol, rtol=rtol)
+
+    # Even when forward output tail rows are masked in the loss, custom VJP
+    # grad_lhs tail rows must be zero.
+    valid = (jnp.arange(m) < active_rows)[:, None]
+    grad_lhs_masked = jax.grad(
+        lambda l: jnp.sum(
+            jnp.where(valid, gmm_fn(l, rhs_arg), 0.0).astype(jnp.float32) ** 2
+        )
+    )(lhs)
+    ref_grad_lhs_masked = jax.grad(
+        lambda l: jnp.sum(
+            jnp.where(valid, ref_fn(l, rhs_arg), 0.0).astype(jnp.float32) ** 2
+        )
+    )(lhs)
+    np.testing.assert_array_equal(
+        np.asarray(grad_lhs_masked[active_rows:], dtype=np.float32), 0.0
+    )
+    self.assert_allclose(
+        grad_lhs_masked, ref_grad_lhs_masked, atol=atol, rtol=rtol
+    )
+
+    # Full VJP with non-zero cotangents and NaN-poisoned tail cotangents.
+    cotangent = random_dense(self.rng(), (m, n), dtype, limit=1)
+    nan_tail_cotangent = jnp.where(valid, cotangent, jnp.nan)
+    for ct in (cotangent, nan_tail_cotangent):
+      grad_lhs, grad_rhs = vjpfun(ct)
+      ref_grad_lhs, ref_grad_rhs = ref_vjpfun(ct)
+      np.testing.assert_array_equal(
+          np.asarray(grad_lhs[active_rows:], dtype=np.float32), 0.0
+      )
+      self.assert_allclose(grad_lhs, ref_grad_lhs, atol=atol, rtol=rtol)
+      self.assert_allclose(grad_rhs, ref_grad_rhs, atol=atol, rtol=rtol)
+
+  def _assert_sharded_tail_zeroing(
+      self, *, interpret: bool | pltpu.InterpretParams
+  ):
+    m, k, n = 256, 256, 256
+    tiling = (64, 128, 128)
+    group_sizes = jnp.array([60, 80, 30, 0], dtype=jnp.int32)
+    active_rows = 170
+    lhs = random_dense(self.rng(), (m, k), jnp.float32, limit=1)
+    rhs = random_dense(self.rng(), (4, k, n), jnp.float32, limit=1)
+    cotangent = random_dense(self.rng(), (m, n), jnp.float32, limit=1)
+
+    def sharded_gmm(l, r):
+      out0 = mblx.gmm(
+          l,
+          r[:2],
+          group_sizes,
+          jnp.float32,
+          tiling=tiling,
+          interpret=interpret,
+      )
+      return mblx.gmm(
+          l,
+          r[2:],
+          group_sizes,
+          jnp.float32,
+          tiling=tiling,
+          group_offset=jnp.array(2, dtype=jnp.int32),
+          existing_out=out0,
+          interpret=interpret,
+      )
+
+    out, vjpfun = jax.vjp(sharded_gmm, lhs, rhs)
+    ref_out, ref_vjpfun = jax.vjp(
+        lambda l, r: jax.lax.ragged_dot(l, r, group_sizes), lhs, rhs
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out[active_rows:], dtype=np.float32), 0.0
+    )
+    self.assert_allclose(out, ref_out, atol=1e-4, rtol=1e-4)
+
+    grad_lhs, grad_rhs = vjpfun(cotangent)
+    ref_grad_lhs, ref_grad_rhs = ref_vjpfun(cotangent)
+    np.testing.assert_array_equal(
+        np.asarray(grad_lhs[active_rows:], dtype=np.float32), 0.0
+    )
+    self.assert_allclose(grad_lhs, ref_grad_lhs, atol=1e-4, rtol=1e-4)
+    self.assert_allclose(grad_rhs, ref_grad_rhs, atol=1e-4, rtol=1e-4)
+
+    # Verify existing_out rows outside the active shard are preserved untouched.
+    sentinel = jnp.full((m, n), 7.5, dtype=jnp.float32)
+    out_preserved = mblx.gmm(
+        lhs,
+        rhs[1:2],
+        group_sizes,
+        jnp.float32,
+        tiling=tiling,
+        group_offset=jnp.array(1, dtype=jnp.int32),
+        existing_out=sentinel,
+        interpret=interpret,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_preserved[:60], dtype=np.float32), 7.5
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_preserved[140:], dtype=np.float32), 7.5
+    )
+    self.assert_allclose(
+        out_preserved[60:140], ref_out[60:140], atol=1e-4, rtol=1e-4
+    )
+
+
+# TODO(tgale): Fix errors with strict dtype promotion.
+@jtu.with_config(jax_numpy_dtype_promotion="standard")
+@jtu.thread_unsafe_test_class(condition=not htu.hypothesis_is_thread_safe())
+class GroupedMatmulTest(_GroupedMatmulTailCheckMixin, jtu.JaxTestCase):
+
+  def setUp(self):
+    if not jtu.test_device_matches(["tpu"]):
+      self.skipTest("Test requires TPU device.")
+
+    super().setUp()
 
   def gmm_test(
       self,
@@ -332,6 +543,86 @@ class GroupedMatmulTest(jtu.JaxTestCase):
     expected_grad_lhs, expected_grad_rhs, *_ = reference_vjpfun(cotangent)
     self.assert_allclose(grad_lhs, expected_grad_lhs, atol=atol, rtol=rtol)
     self.assert_allclose(grad_rhs, expected_grad_rhs, atol=atol, rtol=rtol)
+
+  @parameterized.named_parameters(*TAIL_ZEROING_TEST_CASES)
+  def test_gmm_tail_zeroing(
+      self,
+      m: int,
+      k: int,
+      n: int,
+      tiling: tuple[int, int, int],
+      group_sizes: tuple[int, ...],
+      transpose_rhs: bool,
+      dtype: jax.typing.DTypeLike,
+  ):
+    self._assert_tail_zeroing_and_grad(
+        m=m,
+        k=k,
+        n=n,
+        tiling=tiling,
+        group_sizes=group_sizes,
+        transpose_rhs=transpose_rhs,
+        dtype=dtype,
+        interpret=False,
+    )
+
+  def test_gmm_sharded_tail_zeroing(self):
+    self._assert_sharded_tail_zeroing(interpret=False)
+
+
+@jtu.with_config(jax_numpy_dtype_promotion="standard")
+@jtu.thread_unsafe_test_class()
+class GroupedMatmulInterpretTest(_GroupedMatmulTailCheckMixin, jtu.JaxTestCase):
+
+  def setUp(self):
+    if not jtu.test_device_matches(["cpu"]):
+      self.skipTest("Interpret tests run on CPU.")
+    super().setUp()
+
+  @parameterized.named_parameters(
+      *(
+          {
+              **case,
+              "testcase_name": f"{case['testcase_name']}_{mem}",
+              "uninitialized_memory": mem,
+          }
+          for case in TAIL_ZEROING_TEST_CASES
+          for mem in ("nan", "zero")
+      )
+  )
+  def test_gmm_tail_zeroing_interpret(
+      self,
+      m: int,
+      k: int,
+      n: int,
+      tiling: tuple[int, int, int],
+      group_sizes: tuple[int, ...],
+      transpose_rhs: bool,
+      dtype: jax.typing.DTypeLike,
+      uninitialized_memory: Literal["nan", "zero"],
+  ):
+    self._assert_tail_zeroing_and_grad(
+        m=m,
+        k=k,
+        n=n,
+        tiling=tiling,
+        group_sizes=group_sizes,
+        transpose_rhs=transpose_rhs,
+        dtype=dtype,
+        interpret=pltpu.InterpretParams(
+            uninitialized_memory=uninitialized_memory
+        ),
+    )
+
+  @parameterized.parameters("nan", "zero")
+  def test_gmm_sharded_tail_zeroing_interpret(
+      self, uninitialized_memory: Literal["nan", "zero"]
+  ):
+    self._assert_sharded_tail_zeroing(
+        interpret=pltpu.InterpretParams(
+            uninitialized_memory=uninitialized_memory
+        )
+    )
 
 
 if __name__ == "__main__":
