@@ -293,6 +293,26 @@ def _gather_abstract_eval(*flat_args, tree):
   return out_aval, {state_types.ReadEffect(0)}
 
 
+def _check_vmem_memory_space(
+    memory_space: Any, *, op_name: str, direction: str
+) -> None:
+  """Checks that ``memory_space`` is VMEM (optionally on a VectorSubcoreMesh)."""
+  if isinstance(memory_space, pallas_core.CoreMemorySpace):
+    if not isinstance(memory_space.mesh, sc_core.VectorSubcoreMesh):
+      raise ValueError(
+          f"{op_name} only supports VectorSubcoreMesh, got"
+          f" {type(memory_space.mesh)}"
+      )
+    memory_space = memory_space.memory_space
+  if memory_space not in (
+      tpu_core.MemorySpace.VMEM,
+      pallas_core.MemorySpace.DEFAULT,
+  ):
+    raise ValueError(
+        f"{op_name} only supports {direction} VMEM, got {memory_space}"
+    )
+
+
 @sc_lowering.register_lowering_rule(gather_p)
 def _gather_lowering_rule(
     ctx: sc_lowering.LoweringRuleContext, *flat_args, tree
@@ -301,13 +321,9 @@ def _gather_lowering_rule(
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
   tref_aval = state_types.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state_types.AbstractRef)
-  if tref_aval.memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
-    raise ValueError(
-        f"Gather only supports loading from VMEM, got {tref_aval.memory_space}"
-    )
+  _check_vmem_memory_space(
+      tref_aval.memory_space, op_name="Gather", direction="loading from"
+  )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
     ref, _ = tc_lowering._transform_ref(
@@ -387,22 +403,9 @@ def _scatter_lowering_rule(
   ref_aval, *_ = tree.unflatten(ctx.avals_in)
   tref_aval = state_types.transform_type(transforms, ref_aval)
   assert isinstance(tref_aval, state_types.AbstractRef)
-  if isinstance(tref_aval.memory_space, pallas_core.CoreMemorySpace):
-    if not isinstance(tref_aval.memory_space.mesh, sc_core.VectorSubcoreMesh):
-      raise ValueError(
-          "Scatter only supports VectorSubcoreMesh, got"
-          f" {type(tref_aval.memory_space.mesh)}"
-      )
-    memory_space = tref_aval.memory_space.memory_space
-  else:
-    memory_space = tref_aval.memory_space
-  if memory_space not in (
-      tpu_core.MemorySpace.VMEM,
-      pallas_core.MemorySpace.DEFAULT,
-  ):
-    raise ValueError(
-        f"Scatter only supports storing to VMEM, got {memory_space}"
-    )
+  _check_vmem_memory_space(
+      tref_aval.memory_space, op_name="Scatter", direction="storing to"
+  )
   if transforms:
     ref_block_shape, *_ = ctx.block_shapes
     ref, _ = tc_lowering._transform_ref(

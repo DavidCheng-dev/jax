@@ -1153,6 +1153,41 @@ class VectorSubcoreTest(PallasSCTest):
     with self.assertRaisesRegex(TypeError, "Mask must be a boolean array"):
       kernel(x, indices)
 
+  def test_load_gather_core_memory_space(self):
+    # Regression test ensuring that we can load_gather from a VMEM ref
+    # associated to a vector subcore memory space.
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        num_cores=1,
+    )
+    info = plsc.get_sparse_core_info()
+    shape = (info.num_lanes,)
+    dtype = jnp.int32
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct(
+            (info.num_subcores, info.num_lanes), dtype
+        ),
+        mesh=mesh,
+        scratch_types=[
+            pltpu.VMEM(shape, dtype) @ mesh,
+            pltpu.VMEM(shape, dtype),
+        ],
+    )
+    def kernel(output_ref, src_scratch, dst_scratch):
+      t = jax.lax.axis_index("subcore")
+      src_scratch[...] = jnp.arange(info.num_lanes, dtype=dtype) + t * 1000
+      indices = info.num_lanes - 1 - jnp.arange(info.num_lanes, dtype=dtype)
+      dst_scratch[...] = plsc.load_gather(src_scratch, [indices])
+      pltpu.sync_copy(dst_scratch, output_ref.at[t])
+
+    expected = (
+        jnp.arange(info.num_lanes - 1, -1, -1, dtype=dtype)[None, :]
+        + jnp.arange(info.num_subcores, dtype=dtype)[:, None] * 1000
+    )
+    np.testing.assert_array_equal(kernel(), expected)
+
   def test_store_scatter(self):
     x = jnp.arange(self.num_lanes)
     indices = jax.random.permutation(
@@ -4003,6 +4038,66 @@ class PallasTpuSparseCoreLoweringErrorTest(jtu.JaxTestCase):
           "Only interpret mode is supported on CPU",
       ):
         run_mpmd.lower(x).compile()
+
+  def _lower_load_gather(self, data_mem_space_fn):
+    tpu7x = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    with (
+        jax.sharding.use_abstract_mesh(
+            jax.sharding.AbstractMesh((), (), abstract_device=tpu7x)
+        ),
+        jtu.ignore_warning(category=plsc.SparseCorePushStreamWarning),
+    ):
+      info = plsc.get_sparse_core_info()
+      mesh = plsc.VectorSubcoreMesh(
+          core_axis_name="core",
+          subcore_axis_name="subcore",
+          num_cores=1,
+          num_subcores=info.num_subcores,
+      )
+      shape = (info.num_lanes,)
+
+      @pl.kernel(
+          out_type=jax.ShapeDtypeStruct((info.num_subcores, *shape), jnp.int32),
+          mesh=mesh,
+          scratch_types=[
+              data_mem_space_fn(shape, mesh),
+              pltpu.VMEM(shape, jnp.int32),
+          ],
+      )
+      def kernel(out_hbm, data, values):
+        t = jax.lax.axis_index("subcore")
+        indices = (
+            info.num_lanes - 1 - jnp.arange(info.num_lanes, dtype=jnp.int32)
+        )
+        values[...] = plsc.load_gather(data, [indices])
+        pltpu.sync_copy(values, out_hbm.at[t])
+
+      return jax.jit(kernel).trace().lower(lowering_platforms=("tpu",))
+
+  def test_load_gather_core_memory_space_lowering(self):
+    lowered = self._lower_load_gather(
+        lambda shape, mesh: pltpu.VMEM(shape, jnp.int32) @ mesh
+    )
+    self.assertIn("custom-call", lowered.as_text("hlo"))
+
+  def test_load_gather_core_memory_space_invalid_mesh(self):
+    tc_mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=1)
+    with self.assertRaisesRegex(
+        ValueError, "Gather only supports VectorSubcoreMesh, got"
+    ):
+      self._lower_load_gather(
+          lambda shape, _: pltpu.VMEM(shape, jnp.int32) @ tc_mesh
+      )
+
+  def test_load_gather_core_memory_space_invalid_memory_space(self):
+    with self.assertRaisesRegex(
+        ValueError, "Gather only supports loading from VMEM, got smem"
+    ):
+      self._lower_load_gather(
+          lambda shape, mesh: pltpu.SMEM(shape, jnp.int32) @ mesh
+      )
 
 
 class LoweringCacheTest(jtu.JaxTestCase):
