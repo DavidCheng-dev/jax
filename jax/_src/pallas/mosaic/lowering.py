@@ -2647,6 +2647,28 @@ def _canonicalize_transforms_to_indexer(
   return prev_transforms, idx
 
 
+def _check_strided_access_supported(
+    strides: Sequence[int | None], op_name: str
+) -> None:
+  """Checks that a strided VMEM load or store is supported on TPU."""
+  if len(strides) == 1:
+    raise NotImplementedError(
+        f"Strided {op_name} on a 1D reference without an implicit minor"
+        f" dimension is not supported on TPU (got strides={tuple(strides)})."
+        " As a workaround, reshape the array outside the kernel to move the"
+        " strided axis to a non-last dimension and slice statically (for"
+        " example, reshape (N,) to (N // stride, stride) and slice [:, 0])."
+    )
+  if strides[-1] is not None and strides[-1] != 1:
+    raise NotImplementedError(
+        f"Strided {op_name} with non-unit stride on the last dimension is not"
+        f" supported on TPU (got strides={tuple(strides)}). As a workaround,"
+        " reshape the array outside the kernel to move the strided axis to a"
+        " non-last dimension and slice statically (for example, reshape"
+        " (..., M) to (..., M // stride, stride) and slice [..., :, 0])."
+    )
+
+
 @register_lowering_rule(primitives.load_p, ensure_mlir_values=False)
 def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree, **_):
   ref, transforms, mask, _ = args_tree.unflatten(args_flat)
@@ -2724,6 +2746,7 @@ def _load_lowering_rule(ctx: LoweringRuleContext, *args_flat, args_tree, **_):
     )
   load_aval = jax_core.ShapedArray(sizes, dtype=physical_out_dtype)
   if need_stride:
+    _check_strided_access_supported(strides, "load")
     load_val = tpu.strided_load(
         ctx.aval_to_ir_type(load_aval, is_kernel_boundary=True),
         ref,
@@ -2934,6 +2957,7 @@ def _masked_swap_lowering_rule(
       _dtype_to_ir_type(mem_aval.dtype, is_kernel_boundary=True)
   )
   if need_stride:
+    _check_strided_access_supported(strides, "store")
     result = tpu.strided_load(mem_aval_vec_type, ref, starts, strides)
   else:
     result = vector.load(mem_aval_vec_type, ref, starts)

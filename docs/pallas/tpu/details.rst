@@ -321,6 +321,39 @@ the best performance is achieved when the base offset of the memory access
 has indices divisible by the tiling, and the size of the read region is a
 multiple of the tile size.
 
+Strided slices (slices with ``stride != 1``, such as ``x_ref[0::2]`` or
+``x_ref.at[0::2].get()``) have additional hardware-imposed restrictions on TPU:
+
+* Strided loads and stores are only supported along **non-minor** dimensions
+  (the last dimension of the lowered memory reference must have unit stride
+  ``1``). For example, ``x_ref[0::2, :]`` and ``x_ref[:, 0::2, :]`` are
+  supported, while ``x_ref[0::2]`` on a 1D reference (without an
+  implicit/squeezed minor dimension from a 2D+ ``BlockSpec``) and
+  ``x_ref[:, 0::2]`` along the last dimension are not supported and raise
+  ``NotImplementedError``.
+* Zero-copy ``.at[...]`` reference views only support unit-stride (``stride=1``)
+  slices.
+
+When you need strided access along a 1D or last dimension, reshape the array
+outside the kernel to move the strided axis out of the minormost dimension and
+index it statically inside the kernel:
+
+.. code:: python
+
+  # Instead of x_ref[0::2] on shape (64,):
+  # Reshape (64,) -> (32, 2) outside the kernel, then index [:, 0] inside.
+  def kernel(x_ref, o_ref):
+    o_ref[...] = x_ref[:, 0]
+
+  x_reshaped = jnp.arange(64, dtype=jnp.float32).reshape(32, 2)
+  result = pl.pallas_call(
+      kernel, out_shape=jax.ShapeDtypeStruct((32,), jnp.float32)
+  )(x_reshaped)
+
+Note that if the reshaped trailing dimensions are not divisible by ``(8, 128)``,
+your ``BlockSpec`` must cover the full extent of those dimensions (matching the
+overall array shape on the last two axes).
+
 Elementwise operations
 ^^^^^^^^^^^^^^^^^^^^^^
 
